@@ -1,0 +1,8 @@
+# Pinned to mature releases (PySide6 6.8 LTS, OpenCV 4.x): the newest
+# PySide6 6.12 / OpenCV 5.0 combo crashed with "free(): invalid pointer".
+PySide6>=6.8,<6.9
+PyMuPDF>=1.24.3
+pymupdf-fonts>=1.0.5     # Noto Sans with Vietnamese glyphs (text, watermark, OCR layer)
+opencv-python-headless>=4.10,<5
+numpy>=1.24
+Pillow>=10.0
