@@ -75,13 +75,16 @@ class Detection:
         return out
 
 
-def _estimate_background(gray: np.ndarray) -> np.ndarray:
-    """Smooth illumination estimate (works on a downscaled copy for speed)."""
+def _estimate_background(gray: np.ndarray, div: int = 25) -> np.ndarray:
+    """Smooth illumination estimate (works on a downscaled copy for speed).
+
+    Dark features smaller than ~1/div of the image are treated as content.
+    """
     h, w = gray.shape
     scale = min(1.0, 1000.0 / max(h, w))
     small = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))),
                        interpolation=cv2.INTER_AREA)
-    k = max(15, (min(small.shape) // 25) | 1)
+    k = max(15, (min(small.shape) // div) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
     bg = cv2.medianBlur(bg, 5)
@@ -373,3 +376,23 @@ def white_to_alpha(rgb: np.ndarray, lo: int = 170, hi: int = 235) -> np.ndarray:
     lum = rgb.min(axis=2).astype(np.float32)
     a = np.clip((hi - lum) / max(1, hi - lo), 0, 1)
     return np.dstack([rgb, (a * 255).astype(np.uint8)])
+
+
+def remove_background(rgb: np.ndarray, strength: int = 50) -> np.ndarray:
+    """Make the paper/background of a photo or scan transparent -> RGBA.
+
+    Works on grey, uneven or textured backgrounds: the background is first
+    flattened to white (per channel), then light pixels fade to transparent.
+    strength 0..100: higher removes more (also faint strokes).
+    Colours are un-premultiplied against white so edges keep no grey halo.
+    """
+    flat = np.dstack([cv2.divide(rgb[:, :, c], np.maximum(_estimate_background(rgb[:, :, c], 8), 1),
+                                 scale=255) for c in range(3)]).astype(np.float32)
+    lum = flat.min(axis=2)
+    hi = 252.0 - 0.6 * strength          # 50 -> 222
+    lo = max(0.0, hi - 80.0)
+    a = np.clip((hi - lum) / (hi - lo), 0.0, 1.0)
+    a = cv2.GaussianBlur(a, (0, 0), 0.6)
+    out = 255.0 - (255.0 - flat) / np.maximum(a[:, :, None], 1e-3)
+    out = np.clip(out, 0, 255)
+    return np.dstack([out, a * 255.0]).astype(np.uint8)

@@ -15,7 +15,7 @@ from . import convert, dialogs, imageops
 from .canvas import ERASE_TOOLS, Tool
 from .dialogs import ColorButton
 from .docview import DocView
-from .model import KIND_NATIVE, PdfModel
+from .model import BG_BLEND, BG_KEEP, BG_REMOVE, KIND_NATIVE, PdfModel
 
 APP_NAME = "PDF Studio"
 ALL_FILTER = "PDF và ảnh (*.pdf *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.gif);;PDF (*.pdf);;" \
@@ -165,7 +165,9 @@ class MainWindow(QMainWindow):
 
         self.a_ins_blank = A("Chèn trang trắng", self.insert_blank, "Ctrl+Shift+B")
         self.a_ins_pdf = A("Chèn trang từ file PDF…", self.insert_pdf, "Ctrl+Shift+I")
-        self.a_ins_img = A("Chèn ảnh thành trang…", self.insert_images)
+        self.a_ins_img = A("Chèn ảnh thành trang mới…", self.insert_images)
+        self.a_img_here = A("Chèn ảnh vào trang hiện tại…", self.insert_image_here, "Ctrl+Shift+P",
+                            tip="Chọn ảnh rồi kéo khung trên trang để đặt ảnh")
         self.a_dup = A("Nhân bản trang", self.duplicate_page, "Ctrl+D")
         self.a_rot_l = A("Xoay trái 90°", lambda: self.rotate(-90), "Ctrl+[")
         self.a_rot_r = A("Xoay phải 90°", lambda: self.rotate(90), "Ctrl+]")
@@ -204,7 +206,7 @@ class MainWindow(QMainWindow):
 
         self.doc_actions = [self.a_save, self.a_save_as, self.a_export, self.a_split, self.a_extract,
                             self.a_security, self.a_close, self.a_delete, self.a_ins_blank, self.a_ins_pdf,
-                            self.a_ins_img, self.a_dup, self.a_rot_l, self.a_rot_r, self.a_del_pages,
+                            self.a_ins_img, self.a_img_here, self.a_dup, self.a_rot_l, self.a_rot_r, self.a_del_pages,
                             self.a_move_up, self.a_move_dn, self.a_crop_reset, self.a_ocr, self.a_compress,
                             self.a_deskew, *self.a_enh.values(), self.a_watermark, self.a_pagenum,
                             self.a_zin, self.a_zout, self.a_fit, self.a_fitw, self.a_z100]
@@ -220,7 +222,8 @@ class MainWindow(QMainWindow):
         for a in (self.a_undo, self.a_redo, None, self.a_delete, self.a_clear, self.a_sel_all):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("T&rang")
-        self.page_menu_actions = [self.a_ins_blank, self.a_ins_pdf, self.a_ins_img, self.a_dup, None,
+        self.page_menu_actions = [self.a_img_here, None, self.a_ins_blank, self.a_ins_pdf, self.a_ins_img,
+                                  self.a_dup, None,
                                   self.a_rot_l, self.a_rot_r, None, self.a_move_up, self.a_move_dn, None,
                                   self.a_crop_reset, None, self.a_del_pages, None, self.a_extract]
         for a in self.page_menu_actions:
@@ -261,7 +264,7 @@ class MainWindow(QMainWindow):
         for a in (self.a_zout, self.a_fit, self.a_fitw, self.a_zin):
             tb.addAction(a)
         tb.addSeparator()
-        for a in (self.a_rot_l, self.a_rot_r, self.a_ins_blank, self.a_del_pages):
+        for a in (self.a_rot_l, self.a_rot_r, self.a_ins_blank, self.a_del_pages, self.a_img_here):
             tb.addAction(a)
         tb.addSeparator()
         btn_tools = QPushButton("Công cụ ▾")
@@ -406,11 +409,34 @@ class MainWindow(QMainWindow):
         self.lbl_img.setWordWrap(True)
         b = QPushButton("Chọn ảnh…")
         b.clicked.connect(self._choose_stamp)
-        self.chk_white = QCheckBox("Xóa nền trắng (chữ ký chụp trên giấy)")
-        self.chk_white.setChecked(True)
+        self.cmb_bg = QComboBox()
+        self.cmb_bg.addItem("Giữ nguyên", BG_KEEP)
+        self.cmb_bg.addItem("Xóa nền (nền → trong suốt)", BG_REMOVE)
+        self.cmb_bg.addItem("Hòa trộn với trang (Multiply)", BG_BLEND)
+        self.cmb_bg.setToolTip("Xóa nền: làm trong suốt nền giấy/nền xám của ảnh chụp, chữ ký, sơ đồ.\n"
+                               "Hòa trộn: nền sáng của ảnh 'tan' vào trang, nét tối giữ nguyên.")
+        self.sl_bg = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100, value=50)
+        self.sl_bg.setToolTip("Mạnh hơn = xóa cả nền tối hơn (có thể làm mờ nét nhạt)")
+        self.sl_img_op = QSlider(Qt.Orientation.Horizontal, minimum=10, maximum=100, value=100)
+        self.lbl_img_sel = QLabel("")
+        self.lbl_img_sel.setWordWrap(True)
+        self.lbl_img_sel.setStyleSheet("color: palette(highlight);")
         f.addRow(self.lbl_img)
         f.addRow(b)
-        f.addRow(self.chk_white)
+        f.addRow("Nền ảnh", self.cmb_bg)
+        f.addRow("Mức xóa nền", self.sl_bg)
+        f.addRow("Độ đậm ảnh", self.sl_img_op)
+        f.addRow(self.lbl_img_sel)
+        self._restyle_timer = QTimer(self, singleShot=True, interval=350)
+        self._restyle_timer.timeout.connect(self._restyle_selected_image)
+        self.cmb_bg.currentIndexChanged.connect(self._img_style_changed)
+        self.sl_bg.valueChanged.connect(self._img_style_changed)
+        self.sl_img_op.valueChanged.connect(self._img_style_changed)
+        self._img_style_changed(schedule=False)
+        self.chk_movable = QCheckBox("Di chuyển / đổi cỡ được sau khi chèn")
+        self.chk_movable.setChecked(True)
+        self.chk_movable.setToolTip("Bỏ chọn để ghi thẳng ảnh vào nội dung trang (không sửa được nữa)")
+        f.addRow(self.chk_movable)
         lay.addWidget(g)
         return w
 
@@ -508,6 +534,8 @@ class MainWindow(QMainWindow):
         c.brushSizeChanged.connect(self.spin_brush.setValue)
         c.shapeDrawn.connect(lambda t, p, v=v: self.on_shape(v, t, p))
         c.annotMoved.connect(lambda x, dx, dy, v=v: self.on_annot_moved(v, x, dx, dy))
+        c.annotResized.connect(lambda x, r, v=v: self.on_annot_resized(v, x, r))
+        c.annotSelected.connect(lambda x, v=v: self._on_annot_selected(v, x))
         c.annotActivated.connect(lambda x, v=v: self.on_annot_activated(v, x))
         v.pageChanged.connect(lambda i, v=v: self._page_changed(v, i))
         v.edited.connect(self._update_ui)
@@ -787,6 +815,42 @@ class MainWindow(QMainWindow):
         self._apply(lambda v: v.model.insert_pdf_pages(at, path, d.pages(), password), structure=True,
                     goto=at, msg=lambda n: f"Đã chèn {n} trang")
 
+    def insert_image_here(self):
+        """Pick an image and drop it on the middle of the visible part of the page."""
+        v = self.view()
+        if not v or v.canvas.img is None or not self._choose_stamp():
+            return
+        c = v.canvas
+        h, w = c.img.shape[:2]
+        vis = c.mapToScene(c.viewport().rect()).boundingRect()
+        cx = min(max(vis.center().x(), 0), w)
+        cy = min(max(vis.center().y(), 0), h)
+        self._place_image(v, centre=(cx, cy), width_px=0.4 * min(w, vis.width() if vis.width() > 0 else w))
+
+    def _place_image(self, v, rect=None, centre=None, width_px=None):
+        """Insert self.image_data on the current page, then select it for move/resize."""
+        from PIL import Image
+        import io
+        z = v.canvas.zoom_factor
+        if rect is None:
+            iw, ih = Image.open(io.BytesIO(self.image_data)).size
+            ww, hh = width_px, width_px * ih / max(1, iw)
+            cx, cy = centre
+            rect = (cx - ww / 2, cy - hh / 2, cx + ww / 2, cy + hh / 2)
+        try:
+            with self._busy():
+                xref = v.model.add_image(v.cur, rect, z, self.image_data, self.cmb_bg.currentData(),
+                                         self.sl_img_op.value() / 100, movable=self.chk_movable.isChecked(),
+                                         strength=self.sl_bg.value())
+        except Exception as e:  # noqa: BLE001
+            return self._error(e)
+        v.after_edit(pages=[v.cur])
+        if xref is not None:
+            self._set_tool(Tool.SELECT)
+            v.canvas.select_annot(xref)
+            self.statusBar().showMessage("Đã chèn ảnh — kéo để di chuyển, kéo ô vuông ở góc để đổi kích thước "
+                                         "(giữ Shift: đổi tự do), Del để xóa", 12000)
+
     def insert_images(self):
         v = self.view()
         if not v:
@@ -976,13 +1040,11 @@ class MainWindow(QMainWindow):
                     return
                 x0, y0, x1, y1 = payload
                 if x1 - x0 < 5:
-                    from PIL import Image
-                    import io
-                    iw, ih = Image.open(io.BytesIO(self.image_data)).size
-                    w = 160 * z
-                    x0, y0, x1, y1 = x0 - w / 2, y0 - w * ih / iw / 2, x0 + w / 2, y0 + w * ih / iw / 2
-                with self._busy():
-                    m.add_image(i, (x0, y0, x1, y1), z, self.image_data, self.chk_white.isChecked(), op)
+                    w = 0.35 * v.canvas.img.shape[1]
+                    self._place_image(v, centre=(x0, y0), width_px=w)
+                else:
+                    self._place_image(v, rect=(x0, y0, x1, y1))
+                return
             elif tool == Tool.PEN:
                 m.add_ink(i, [payload], z, ink, width, op)
             elif tool == Tool.HIGHLIGHT:
@@ -1007,6 +1069,58 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001
             return self._error(e)
         v.after_edit(pages=[i])
+
+    # ---- style of the selected image (background / blend / opacity)
+    def _selected_image(self):
+        v = self.view()
+        if not v or self.tool != Tool.SELECT or v.canvas.annot_sel is None:
+            return None, None
+        x = v.canvas.annot_sel
+        return (v, x) if v.canvas._annot_type(x) == "Stamp" else (None, None)
+
+    def _on_annot_selected(self, v, xref):
+        if v is not self.view():
+            return
+        _, x = self._selected_image()
+        if x is None:
+            self.lbl_img_sel.setText("")
+            return
+        st = v.model.image_style(x)
+        if st:
+            for wdg in (self.cmb_bg, self.sl_bg, self.sl_img_op):
+                wdg.blockSignals(True)
+            self.cmb_bg.setCurrentIndex(max(0, self.cmb_bg.findData(st["bg"])))
+            self.sl_bg.setValue(int(st["strength"]))
+            self.sl_img_op.setValue(int(round(st["opacity"] * 100)))
+            for wdg in (self.cmb_bg, self.sl_bg, self.sl_img_op):
+                wdg.blockSignals(False)
+            self.sl_bg.setEnabled(self.cmb_bg.currentData() == BG_REMOVE)
+        self.lbl_img_sel.setText("Đang chọn 1 ảnh — đổi “Nền ảnh / Mức xóa nền / Độ đậm ảnh” sẽ áp dụng ngay.")
+
+    def _img_style_changed(self, *_, schedule=True):
+        self.sl_bg.setEnabled(self.cmb_bg.currentData() == BG_REMOVE)
+        if schedule and self._selected_image()[1] is not None:
+            self._restyle_timer.start()
+
+    def _restyle_selected_image(self):
+        v, x = self._selected_image()
+        if x is None:
+            return
+        try:
+            with self._busy():
+                new = v.model.restyle_image(v.cur, x, self.cmb_bg.currentData(), self.sl_img_op.value() / 100,
+                                            self.sl_bg.value())
+        except Exception as e:  # noqa: BLE001
+            return self._error(e)
+        v.after_edit(pages=[v.cur])
+        v.canvas.select_annot(new)
+
+    def on_annot_resized(self, v, xref, rect):
+        try:
+            v.model.resize_annot(v.cur, xref, rect, v.canvas.zoom_factor)
+        except Exception as e:  # noqa: BLE001
+            return self._error(e)
+        v.after_edit(pages=[v.cur])
 
     def on_annot_moved(self, v, xref, dx, dy):
         try:

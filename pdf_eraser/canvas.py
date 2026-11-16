@@ -77,6 +77,7 @@ class PageCanvas(QGraphicsView):
     shapeDrawn = Signal(object, object)
     annotSelected = Signal(object)            # xref or None
     annotMoved = Signal(int, float, float)    # xref, dx, dy (px)
+    annotResized = Signal(int, object)         # xref, (x0, y0, x1, y1) px
     annotActivated = Signal(int)              # double click
 
     def __init__(self, parent=None):
@@ -128,6 +129,9 @@ class PageCanvas(QGraphicsView):
         self._pan_last = None
         self._space = False
         self._moving_annot = None
+        self._resizing = None      # (xref, anchor QPointF, keep_aspect ratio or None)
+        self._hover = None         # annotation under the mouse (Select tool)
+        self._handle_items: list[QGraphicsRectItem] = []
 
     # ------------------------------------------------------------------ image
     def set_image(self, img: np.ndarray, zoom: float, keep_view=False):
@@ -164,6 +168,7 @@ class PageCanvas(QGraphicsView):
         self.resetTransform()
         self.scale(z, z)
         self._update_brush_cursor()
+        self._refresh_handles()
         self.zoomChanged.emit(z)
 
     def zoom_by(self, f: float):
@@ -174,6 +179,7 @@ class PageCanvas(QGraphicsView):
             return
         self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self._update_brush_cursor()
+        self._refresh_handles()
         self.zoomChanged.emit(self.zoom())
 
     def fit_width(self):
@@ -278,10 +284,13 @@ class PageCanvas(QGraphicsView):
         return None
 
     def _refresh_annots(self):
+        # only the annotation under the mouse gets a thin outline (nothing is drawn
+        # into the PDF — these are on-screen guides of the Select tool)
         path = QPainterPath()
-        if self.tool == Tool.SELECT:
-            for _, _, (x0, y0, x1, y1) in self.annots:
-                path.addRect(QRectF(x0, y0, x1 - x0, y1 - y0))
+        if self.tool == Tool.SELECT and self._hover is not None and self._hover != self.annot_sel:
+            r = self._annot_rect(self._hover)
+            if r is not None:
+                path.addRect(r)
         self._annot_item.setPath(path)
         pen = QPen(QColor(0, 120, 255, 160), 0, Qt.PenStyle.DashLine)
         pen.setCosmetic(True)
@@ -292,10 +301,57 @@ class PageCanvas(QGraphicsView):
             spen = QPen(QColor(0, 120, 255), 2)
             spen.setCosmetic(True)
             self._annot_sel_item.setPen(spen)
-            self._annot_sel_item.setBrush(QBrush(QColor(0, 120, 255, 30)))
+            self._annot_sel_item.setBrush(Qt.BrushStyle.NoBrush)
             self._annot_sel_item.setVisible(True)
         else:
             self._annot_sel_item.setVisible(False)
+        self._refresh_handles()
+
+    # ---- resize handles (4 corners of the selected annotation)
+    HANDLE_PX = 9
+
+    def _annot_type(self, xref):
+        for x, t, _ in self.annots:
+            if x == xref:
+                return t
+        return None
+
+    def _corners(self, r: QRectF):
+        return [r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()]
+
+    def _refresh_handles(self):
+        for it in self._handle_items:
+            self.scene().removeItem(it)
+        self._handle_items = []
+        if self.tool != Tool.SELECT or self.annot_sel is None:
+            return
+        if self._annot_type(self.annot_sel) == "Text":     # sticky note icon: fixed size
+            return
+        r = self._annot_rect(self.annot_sel)
+        if r is None:
+            return
+        h = self.HANDLE_PX / max(1e-6, self.zoom())
+        for c in self._corners(r):
+            it = QGraphicsRectItem(QRectF(c.x() - h / 2, c.y() - h / 2, h, h))
+            pen = QPen(QColor(0, 120, 255), 1)
+            pen.setCosmetic(True)
+            it.setPen(pen)
+            it.setBrush(QBrush(QColor(255, 255, 255)))
+            it.setZValue(8)
+            self.scene().addItem(it)
+            self._handle_items.append(it)
+
+    def _handle_at(self, view_pos) -> int | None:
+        """Index of the corner handle under the mouse (view coords), or None."""
+        if self.tool != Tool.SELECT or self.annot_sel is None or not self._handle_items:
+            return None
+        r = self._annot_rect(self.annot_sel)
+        for k, c in enumerate(self._corners(r)):
+            d = self.mapFromScene(c) - view_pos
+            if abs(d.x()) <= self.HANDLE_PX and abs(d.y()) <= self.HANDLE_PX:
+                return k
+        return None
+
 
     # -------------------------------------------------------------- drawing
     def _refresh_overlay(self):
@@ -338,6 +394,7 @@ class PageCanvas(QGraphicsView):
         self._drag_start = None
         self._points = []
         self._moving_annot = None
+        self._resizing = None
 
     def _ink_pen(self, width_px=None):
         pen = QPen(QColor(self.ink_color), width_px or 0, Qt.PenStyle.SolidLine,
@@ -389,6 +446,20 @@ class PageCanvas(QGraphicsView):
         self.scene().addItem(item)
         self._preview = item
 
+    def _resize_rect(self, p: QPointF, mods) -> QRectF:
+        """Rect from the fixed anchor corner to p; keeps aspect for images unless Shift."""
+        _, anchor, ratio = self._resizing
+        dx, dy = p.x() - anchor.x(), p.y() - anchor.y()
+        if ratio and not (mods & Qt.KeyboardModifier.ShiftModifier):
+            w, h = abs(dx), abs(dy)
+            if w / ratio > h:
+                h = w / ratio
+            else:
+                w = h * ratio
+            dx = w if dx >= 0 else -w
+            dy = h if dy >= 0 else -h
+        return QRectF(anchor, QPointF(anchor.x() + dx, anchor.y() + dy)).normalized()
+
     # --------------------------------------------------------- mouse events
     def _scene_pt(self, event) -> QPointF:
         return self.mapToScene(event.position().toPoint())
@@ -410,6 +481,20 @@ class PageCanvas(QGraphicsView):
         self._drag_button = btn
         self._points = [p]
         if self.tool == Tool.SELECT:
+            k = self._handle_at(event.position().toPoint())
+            if k is not None:
+                r = self._annot_rect(self.annot_sel)
+                anchor = self._corners(r)[(k + 2) % 4]
+                ratio = r.width() / r.height() if self._annot_type(self.annot_sel) == "Stamp" and r.height() else None
+                self._resizing = (self.annot_sel, anchor, ratio)
+                item = QGraphicsRectItem(r)
+                pen = QPen(QColor(0, 120, 255), 0, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                item.setPen(pen)
+                item.setZValue(7)
+                self.scene().addItem(item)
+                self._preview = item
+                return
             xref = self._annot_at(p)
             self.select_annot(xref)
             if xref is not None:
@@ -446,10 +531,24 @@ class PageCanvas(QGraphicsView):
         if self.tool == Tool.BRUSH and self.img is not None:
             self._brush_cursor.setVisible(True)
             self._brush_cursor.setPos(p)
+        if self.tool == Tool.SELECT and self._drag_start is None:
+            k = self._handle_at(event.position().toPoint())
+            if k is not None:
+                self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor if k in (0, 2)
+                                          else Qt.CursorShape.SizeBDiagCursor)
+            hov = self._annot_at(p)
+            if k is None:
+                self.viewport().setCursor(Qt.CursorShape.SizeAllCursor if hov is not None
+                                          else Qt.CursorShape.ArrowCursor)
+            if hov != self._hover:
+                self._hover = hov
+                self._refresh_annots()
         if self._drag_start is None or self._preview is None:
             return super().mouseMoveEvent(event)
         s = self._drag_start
-        if self._moving_annot is not None:
+        if self._resizing is not None:
+            self._preview.setRect(self._resize_rect(p, event.modifiers()))
+        elif self._moving_annot is not None:
             self._preview.setPos(p - s)
         elif isinstance(self._preview, (QGraphicsRectItem, QGraphicsEllipseItem)):
             self._preview.setRect(QRectF(s, p).normalized())
@@ -473,11 +572,18 @@ class PageCanvas(QGraphicsView):
         start = self._drag_start
         pts = self._points + [p]
         moving = self._moving_annot
+        resizing = self._resizing
+        new_rect = self._resize_rect(p, event.modifiers()) if resizing else None
         self._cancel_preview()
         dragged = (self.mapFromScene(start) - self.mapFromScene(p)).manhattanLength() > 4
         t = self.tool
 
         if t == Tool.SELECT:
+            if resizing is not None:
+                if dragged and new_rect.width() > 3 and new_rect.height() > 3:
+                    self.annotResized.emit(resizing[0], (new_rect.left(), new_rect.top(),
+                                                         new_rect.right(), new_rect.bottom()))
+                return
             if moving is not None and dragged:
                 self.annotMoved.emit(moving, p.x() - start.x(), p.y() - start.y())
             return

@@ -20,7 +20,7 @@ bash run.sh a.pdf b.pdf anh.jpg   # mở nhiều file (mỗi file 1 tab; ảnh �
 | **Trang** | Chèn trang trắng, chèn trang từ PDF khác (chọn khoảng trang), chèn ảnh thành trang, nhân bản, xoay, xóa, **kéo-thả thumbnail để sắp xếp**, Alt+↑/↓ di chuyển, cắt lề (C), trích trang ra file |
 | **Chuyển đổi** | Ảnh → PDF (nhiều ảnh, TIFF nhiều trang, khổ A4/A5/Letter/vừa ảnh, lề), PDF → ảnh PNG/JPG theo DPI, gộp nhiều PDF + ảnh, tách file (mỗi trang / mỗi N trang / theo khoảng) |
 | **Tối ưu** | Nén giảm dung lượng (DPI ảnh, chất lượng JPEG, chuyển xám), OCR tiếng Việt/Anh → PDF tìm kiếm & copy được |
-| **Chú thích / nội dung** | Chữ tiếng Việt (T), ảnh / chữ ký / con dấu có tự xóa nền trắng (I), bút vẽ (P), highlight (G), khung (K), elip (E), mũi tên (A), ghi chú (N). Công cụ Chọn (V): kéo để di chuyển, Del xóa, double-click sửa nội dung |
+| **Chú thích / nội dung** | Chữ tiếng Việt (T), **chèn ảnh / chữ ký / con dấu lên trang (Ctrl+Shift+P hoặc I) — kéo để di chuyển, kéo góc để đổi cỡ**, nền ảnh: giữ nguyên / **xóa nền** (nền giấy, nền xám, vân sọc → trong suốt, chỉnh mức) / **hòa trộn với trang** (Multiply) — đổi được cả sau khi chèn, bút vẽ (P), highlight (G), khung (K), elip (E), mũi tên (A), ghi chú (N). Công cụ Chọn (V): kéo để di chuyển, Del xóa, double-click sửa nội dung |
 | **Watermark / số trang** | Watermark chữ (xoay góc, độ mờ) hoặc ảnh, trên/dưới nội dung; đánh số trang theo mẫu `Trang {n}/{N}`, 6 vị trí |
 | **Ảnh scan** | Làm thẳng trang nghiêng (deskew tự động), làm trắng nền, thang xám tăng tương phản, trắng đen như máy photo |
 | **Bảo mật** | Đặt / bỏ mật khẩu (AES-256), giới hạn quyền in / copy / sửa; mở file có mật khẩu |
@@ -44,6 +44,7 @@ Chữ / ảnh / watermark / số trang được ghi vào nội dung trang; bút,
 | Ctrl+Shift+B | Chèn trang trắng | Ctrl+Shift+I | Chèn trang từ PDF |
 | Ctrl+[ / Ctrl+] | Xoay trái / phải | Ctrl+Delete | Xóa trang |
 | Ctrl+D | Nhân bản trang | Alt+↑ / Alt+↓ | Di chuyển trang |
+| Ctrl+Shift+P | Chèn ảnh vào trang hiện tại | I | Công cụ Ảnh / chữ ký |
 | Ctrl+Z / Ctrl+Y | Hoàn tác / làm lại | Del | Xóa vùng chọn / chú thích |
 | PgUp / PgDn | Trang trước / sau | Ctrl+lăn, Ctrl+0/1/2 | Zoom, vừa trang, 100%, vừa rộng |
 

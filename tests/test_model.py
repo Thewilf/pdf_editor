@@ -143,7 +143,7 @@ def test_text_image_watermark_pagenumbers(sample, tmp_path):
     cv2.putText(sig, "Ky", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 150), 4)
     ok, png = cv2.imencode(".png", sig)
     img, zoom = m.render(0)
-    m.add_image(0, (1000, 1500, 1400, 1660), zoom, png.tobytes(), remove_white=True)
+    m.add_image(0, (1000, 1500, 1400, 1660), zoom, png.tobytes(), bg="remove")
     m.watermark(list(range(m.page_count)), text="BẢN NHÁP", opacity=0.3)
     m.page_numbers(list(range(m.page_count)), fmt="Trang {n}/{N}")
     for i in range(m.page_count):
@@ -254,3 +254,51 @@ def test_ocr(tmp_path, rot):
     exp_x = 60 * 612 / 850
     if rot == 0:
         assert abs(vis.x0 - exp_x) < 15
+
+
+@pytest.mark.parametrize("rot", [0, 90])
+def test_image_stamp_upright_and_resizable(sample, rot):
+    m = PdfModel.open(sample)
+    if rot:
+        m.rotate_pages([2], rot)
+    img = np.full((100, 200, 3), 255, np.uint8)
+    img[:50] = (0, 0, 220)        # BGR: red top half
+    img[50:] = (220, 0, 0)        # blue bottom half
+    ok, png = cv2.imencode(".png", img)
+    _, zoom = m.render(2)
+    xref = m.add_image(2, (100, 100, 500, 300), zoom, png.tobytes())
+    out, _ = m.render(2)
+    red = (out[:, :, 0].astype(int) - out[:, :, 2] > 100)
+    blue = (out[:, :, 2].astype(int) - out[:, :, 0] > 100)
+    ry, by = np.nonzero(red)[0].mean(), np.nonzero(blue)[0].mean()
+    assert ry < by                       # red above blue => upright on screen
+    m.resize_annot(2, xref, (100, 100, 900, 500), zoom)
+    (x, t, r), = [a for a in m.annots(2, zoom) if a[0] == xref]
+    assert abs(r[2] - 900) < 6 and abs(r[3] - 500) < 6
+
+
+def test_image_background_remove_blend_restyle(sample):
+    from pdf_eraser.model import BG_BLEND, BG_KEEP, BG_REMOVE
+    m = PdfModel.open(sample)
+    # grey textured background with a black line, like a photographed diagram
+    rng = np.random.default_rng(0)
+    img = (190 + rng.integers(0, 25, (200, 400, 1))).repeat(3, axis=2).astype(np.uint8)
+    img[95:105, 20:380] = 0
+    ok, png = cv2.imencode(".png", img)
+    out0, zoom = m.render(2)                       # vector page: white background
+    rect = (100, 100, 500, 300)
+    xref = m.add_image(2, rect, zoom, png.tobytes(), bg=BG_KEEP)
+    out, _ = m.render(2)
+    assert out[130, 300].mean() < 225              # grey box visible
+    xref = m.restyle_image(2, xref, BG_REMOVE, 1.0, 50)
+    out, _ = m.render(2)
+    assert out[130, 300].min() > 245               # background gone
+    assert out[200, 300].max() < 80                # line kept
+    xref = m.restyle_image(2, xref, BG_BLEND, 1.0, 50)
+    assert m.doc[2].load_annot(xref).blendmode == "Multiply"
+    assert m.image_style(xref)["bg"] == BG_BLEND
+    # restyle also works without the session cache (image read back from the PDF)
+    m._stamp_src.clear()
+    xref = m.restyle_image(2, xref, BG_REMOVE, 0.5, 50)
+    r = [a for a in m.annots(2, zoom) if a[0] == xref][0][2]
+    assert abs(r[0] - 100) < 4 and abs(r[2] - 500) < 4

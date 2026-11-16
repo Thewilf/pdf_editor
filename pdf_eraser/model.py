@@ -35,6 +35,10 @@ from . import fonts, imageops
 KIND_NATIVE = "native"
 KIND_VECTOR = "vector"
 
+BG_KEEP = "keep"        # image as is
+BG_REMOVE = "remove"    # background -> transparent
+BG_BLEND = "blend"      # keep pixels, Multiply blend with the page (white disappears)
+
 UNDO_BUDGET = 600 * 1024 * 1024     # bytes of snapshots kept for undo
 UNDO_MIN_STEPS = 5
 
@@ -114,6 +118,7 @@ class PdfModel:
         self._info: dict[int, PageInfo] = {}
         self._img_usage: dict[int, int] | None = None
         self._raster: dict[int, tuple[int, np.ndarray]] = {}   # page -> (xref, working image)
+        self._stamp_src: dict[int, tuple[bytes, dict]] = {}    # stamp xref -> (original image, style)
 
     @classmethod
     def open(cls, path: str, password: str | None = None) -> "PdfModel":
@@ -673,12 +678,128 @@ class PdfModel:
             if rc < 0:
                 raise ValueError("Khung chữ quá nhỏ cho nội dung này")
 
-    def add_image(self, i, rect_px, zoom, data: bytes, remove_white: bool = False, opacity: float = 1.0):
-        page = self.doc[i]
+    def add_image(self, i, rect_px, zoom, data: bytes, bg=BG_KEEP, opacity: float = 1.0,
+                  movable: bool = True, strength: int = 50) -> int | None:
+        """Place an image on top of the page.
+
+        bg: BG_KEEP / BG_REMOVE (background -> transparent) / BG_BLEND (Multiply with page).
+        movable=True: as an image Stamp annotation (can be moved / resized / restyled
+        later with the Select tool; prints like page content). Returns its xref.
+        movable=False: burnt into the page content.
+        """
+        if bg is True or bg is False:          # backwards compatible bool "remove white"
+            bg = BG_REMOVE if bg else BG_KEEP
         r = self.rect_to_page(i, *rect_px, zoom)
-        stream = prepare_image(data, remove_white, opacity)
+        stream = prepare_image(data, bg, opacity, strength)
         with self.edit():
-            page.insert_image(r, stream=stream, keep_proportion=True, rotate=page.rotation, overlay=True)
+            page = self.doc[i]
+            if not movable:
+                page.insert_image(r, stream=stream, keep_proportion=True, rotate=page.rotation, overlay=True)
+                return None
+            xref = self._add_stamp(page, r, stream, bg == BG_BLEND)
+        self._stamp_src[xref] = (data, {"bg": bg, "opacity": opacity, "strength": strength})
+        return xref
+
+    @staticmethod
+    def _add_stamp(page, rect, stream: bytes, blend: bool) -> int:
+        if page.rotation % 360:
+            # stamp images are drawn in unrotated page space: pre-rotate so they look upright
+            im = Image.open(io.BytesIO(stream)).rotate(page.rotation % 360, expand=True)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            stream = buf.getvalue()
+        a = page.add_stamp_annot(rect, stamp=stream)
+        a.set_info(content="", title="Ảnh")
+        if blend:
+            a.set_blendmode(pymupdf.PDF_BM_Multiply)
+        a.update()
+        return a.xref
+
+    def image_style(self, xref) -> dict | None:
+        src = self._stamp_src.get(xref)
+        return dict(src[1]) if src else None
+
+    def _stamp_image_bytes(self, i, xref) -> bytes:
+        """Original bytes of an image stamp (session cache, else read from its appearance)."""
+        if xref in self._stamp_src:
+            return self._stamp_src[xref][0]
+        import re
+        kind, val = self.doc.xref_get_key(xref, "AP/N")
+        if kind != "xref":
+            raise ValueError("Chú thích này không phải ảnh")
+        apx = int(val.split()[0])
+        _, res = self.doc.xref_get_key(apx, "Resources/XObject")
+        m = re.search(r"(\d+) 0 R", res or "")
+        if not m:
+            raise ValueError("Chú thích này không phải ảnh")
+        imx = int(m.group(1))
+        pix = pymupdf.Pixmap(self.doc, imx)
+        kind, sm = self.doc.xref_get_key(imx, "SMask")
+        if kind == "xref":
+            pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(self.doc, int(sm.split()[0])))
+        data = pix.tobytes("png")
+        rot = self.doc[i].rotation % 360
+        if rot:                       # undo the pre-rotation done when it was inserted
+            im = Image.open(io.BytesIO(data)).rotate(-rot, expand=True)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            data = buf.getvalue()
+        return data
+
+    def restyle_image(self, i, xref, bg=BG_KEEP, opacity=1.0, strength=50) -> int:
+        """Re-process an inserted image (background / blend / opacity), same place & size."""
+        data = self._stamp_image_bytes(i, xref)
+        stream = prepare_image(data, bg, opacity, strength)
+        with self.edit():
+            page = self.doc[i]
+            a = page.load_annot(xref)
+            rect = pymupdf.Rect(a.rect)
+            page.delete_annot(a)
+            new = self._add_stamp(page, rect, stream, bg == BG_BLEND)
+            a2 = page.load_annot(new)
+            if abs(a2.rect.width - rect.width) > 0.5 or abs(a2.rect.height - rect.height) > 0.5:
+                a2.set_rect(rect)
+                a2.update()
+        self._stamp_src[new] = (data, {"bg": bg, "opacity": opacity, "strength": strength})
+        return new
+
+    def resize_annot(self, i, xref, rect_px, zoom) -> bool:
+        """Give an annotation a new bounding box (render px of page i)."""
+        new = self.rect_to_page(i, *rect_px, zoom)
+        with self.edit():
+            page = self.doc[i]
+            a = page.load_annot(xref)
+            if a is None:
+                raise ValueError("Không tìm thấy chú thích")
+            t = a.type[0]
+            old = a.rect
+            sx = new.width / old.width if old.width else 1
+            sy = new.height / old.height if old.height else 1
+
+            def tr(x, y):
+                return (new.x0 + (x - old.x0) * sx, new.y0 + (y - old.y0) * sy)
+
+            if t == pymupdf.PDF_ANNOT_INK:
+                style = (a.colors, a.border.get("width", 1), a.opacity, a.info)
+                strokes = [[tr(x, y) for x, y in st] for st in a.vertices]
+                page.delete_annot(a)
+                a = page.add_ink_annot(strokes)
+                a.set_colors(stroke=style[0].get("stroke"))
+                a.set_border(width=style[1])
+                a.set_opacity(style[2])
+                a.set_info(style[3])
+            elif t in (pymupdf.PDF_ANNOT_LINE, pymupdf.PDF_ANNOT_POLY_LINE, pymupdf.PDF_ANNOT_POLYGON):
+                a.set_vertices([tr(x, y) for x, y in a.vertices])
+            elif t == pymupdf.PDF_ANNOT_HIGHLIGHT:
+                info = (a.colors, a.opacity)
+                page.delete_annot(a)
+                a = page.add_highlight_annot(new)
+                a.set_colors(stroke=info[0].get("stroke"))
+                a.set_opacity(info[1])
+            else:
+                a.set_rect(new)
+            a.update()
+        return True
 
     def watermark(self, pages, text=None, image: bytes | None = None, fontsize=60, color=(200, 0, 0),
                   opacity=0.25, angle=45, scale=0.5, overlay=True):
@@ -701,7 +822,7 @@ class PdfModel:
                     w.append(c + (-tw / 2, fs * 0.35), text, font=f, fontsize=fs)
                     w.write_text(page, morph=(c, pymupdf.Matrix(page.rotation + angle)), overlay=overlay)
                 if image:
-                    stream = prepare_image(image, False, opacity)
+                    stream = prepare_image(image, BG_KEEP, opacity)
                     im = Image.open(io.BytesIO(stream))
                     iw, ih = im.size
                     s = scale * min(W / iw, H / ih)
@@ -778,15 +899,19 @@ class PdfModel:
         self.saved_version = self.version
 
 
-def prepare_image(data: bytes, remove_white=False, opacity=1.0) -> bytes:
-    """Normalise an image for insertion: EXIF orientation, optional white->alpha, opacity."""
+def prepare_image(data: bytes, bg=BG_KEEP, opacity=1.0, strength: int = 50) -> bytes:
+    """Normalise an image for insertion: EXIF orientation, background removal, opacity."""
+    if bg is True:
+        bg = BG_REMOVE
+    elif bg is False or bg is None:
+        bg = BG_KEEP
     im = Image.open(io.BytesIO(data))
     from PIL import ImageOps
     im = ImageOps.exif_transpose(im)
-    if not remove_white and opacity >= 1.0 and im.format == "JPEG" and im.mode in ("RGB", "L"):
+    if bg != BG_REMOVE and opacity >= 1.0 and im.format == "JPEG" and im.mode in ("RGB", "L"):
         return data
-    if remove_white:
-        rgba = imageops.white_to_alpha(np.asarray(im.convert("RGB")))
+    if bg == BG_REMOVE:
+        rgba = imageops.remove_background(np.asarray(im.convert("RGB")), strength)
     else:
         rgba = np.asarray(im.convert("RGBA")).copy()
     if opacity < 1.0:

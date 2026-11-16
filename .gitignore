@@ -18,3 +18,5 @@ core.*
 .vscode/
 .idea/
 .DS_Store
+
+.pdf

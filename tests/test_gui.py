@@ -136,3 +136,65 @@ def test_page_ops_tabs_convert(win, monkeypatch):
     assert w.tabs.count() == 2 and w.model().page_count == 1 and w.model().modified
     w.tabs.setCurrentIndex(0)
     assert w.view().model.path == src
+
+
+def test_insert_image_into_current_page(win, monkeypatch):
+    import cv2
+    import numpy as np
+    from PySide6.QtWidgets import QFileDialog
+    w, src, tmp = win
+    png = str(tmp / "logo.png")
+    img = np.full((100, 200, 3), 255, np.uint8)
+    img[20:80, 20:180] = (0, 0, 200)          # BGR red
+    cv2.imwrite(png, img)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (png, "")))
+    v = w.view()
+    c = v.canvas
+    w.insert_image_here()                     # placed immediately, then selected
+    assert w.tool == Tool.SELECT and c.annot_sel is not None
+    stamp = [a for a in v.model.annots(0, c.zoom_factor) if a[1] == "Stamp"]
+    assert len(stamp) == 1
+    x0, y0, x1, y1 = stamp[0][2]
+    out, _ = v.model.render(0)
+    mid = out[int((y0 + y1) / 2), int((x0 + x1) / 2)].astype(int)
+    assert mid[0] - mid[2] > 100                # red logo visible on top of the scan
+
+    # resize from the bottom-right handle (keeps aspect ratio)
+    drag(c, (x1, y1), (x1 + 200, y1 + 40))
+    r2 = [a for a in v.model.annots(0, c.zoom_factor) if a[1] == "Stamp"][0][2]
+    assert abs((r2[2] - r2[0]) - (x1 - x0 + 200)) < 12
+    assert abs((r2[2] - r2[0]) / (r2[3] - r2[1]) - (x1 - x0) / (y1 - y0)) < 0.1
+    # move it
+    drag(c, ((r2[0] + r2[2]) / 2, (r2[1] + r2[3]) / 2), ((r2[0] + r2[2]) / 2 + 150, (r2[1] + r2[3]) / 2 + 90))
+    r3 = [a for a in v.model.annots(0, c.zoom_factor) if a[1] == "Stamp"][0][2]
+    assert abs(r3[0] - (r2[0] + 150)) < 8 and abs(r3[1] - (r2[1] + 90)) < 8
+    # drag a box with the Image tool -> second image exactly in that box
+    w._set_tool(Tool.IMAGE)
+    drag(c, (200, 1200), (600, 1400))
+    assert len([a for a in v.model.annots(0, c.zoom_factor) if a[1] == "Stamp"]) == 2
+
+
+def test_restyle_selected_image(win, monkeypatch):
+    import cv2
+    import numpy as np
+    from PySide6.QtWidgets import QFileDialog
+    from pdf_eraser.model import BG_BLEND, BG_REMOVE
+    w, src, tmp = win
+    png = str(tmp / "grey.png")
+    img = np.full((120, 240, 3), 200, np.uint8)
+    img[55:65] = 0
+    cv2.imwrite(png, img)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (png, "")))
+    v = w.view()
+    w.insert_image_here()
+    x0 = v.canvas.annot_sel
+    assert w.lbl_img_sel.text()
+    w.cmb_bg.setCurrentIndex(w.cmb_bg.findData(BG_REMOVE))
+    w._restyle_selected_image()                   # (normally fired by a 350 ms timer)
+    x1 = v.canvas.annot_sel
+    assert x1 is not None and x1 != x0 and v.model.image_style(x1)["bg"] == BG_REMOVE
+    w.cmb_bg.setCurrentIndex(w.cmb_bg.findData(BG_BLEND))
+    w._restyle_selected_image()
+    assert v.model.doc[0].load_annot(v.canvas.annot_sel).blendmode == "Multiply"
+    w.undo()
+    assert v.model.image_style(x1)["bg"] == BG_REMOVE
